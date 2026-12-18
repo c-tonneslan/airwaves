@@ -21,6 +21,10 @@ export const runtime = "edge";
 const SHORT_CACHE = { "Cache-Control": "s-maxage=60, stale-while-revalidate=120" };
 const LONG_CACHE = { "Cache-Control": "s-maxage=3600, stale-while-revalidate=86400" };
 
+// Real servers use 8-32 KB. The header is remote input, so cap it rather than
+// let one station make us buffer megabytes.
+const MAX_METAINT = 64 * 1024;
+
 export async function GET(req: Request) {
   const requestUrl = new URL(req.url);
   const streamUrl = requestUrl.searchParams.get("url");
@@ -35,15 +39,15 @@ export async function GET(req: Request) {
     return json({ title: null, error: "http stream blocked on https page" }, 200, LONG_CACHE);
   }
 
+  // One deadline for the whole exchange (connect, headers, and body reads),
+  // so a slow-dripping stream can't hold the function open.
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 5000);
-
     const resp = await fetch(streamUrl, {
       headers: { "Icy-MetaData": "1" },
       signal: controller.signal,
     });
-    clearTimeout(timeout);
 
     if (!resp.ok || !resp.body) {
       return json({ title: null, error: `stream returned ${resp.status}` }, 200, SHORT_CACHE);
@@ -51,9 +55,9 @@ export async function GET(req: Request) {
 
     const metaIntRaw = resp.headers.get("icy-metaint");
     const metaInt = metaIntRaw ? parseInt(metaIntRaw, 10) : 0;
-    if (!metaInt || !Number.isFinite(metaInt)) {
-      // Stream doesn't expose ICY metadata at all (true for many HLS feeds
-      // and a fair number of older shoutcast servers).
+    if (!Number.isFinite(metaInt) || metaInt < 1 || metaInt > MAX_METAINT) {
+      // Stream doesn't expose (usable) ICY metadata: true for many HLS feeds
+      // and a fair number of older shoutcast servers.
       await resp.body.cancel();
       return json({ title: null, reason: "no-icy-metadata" }, 200, LONG_CACHE);
     }
@@ -63,6 +67,8 @@ export async function GET(req: Request) {
   } catch (e) {
     const msg = e instanceof Error ? e.message : "fetch failed";
     return json({ title: null, error: msg }, 200, SHORT_CACHE);
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
@@ -72,47 +78,35 @@ async function readFirstMetadata(
 ): Promise<string | null> {
   const reader = body.getReader();
   // Maximum metadata block length per the ICY spec is 16 * 255 = 4080 bytes,
-  // plus the one-byte length prefix.
-  const target = metaInt + 1 + 4080;
-  let buf: Uint8Array = new Uint8Array(0);
+  // plus the one-byte length prefix. Allocate once and copy chunks in, so the
+  // cost is linear in bytes read (re-concatenating on every chunk was
+  // quadratic).
+  const buf = new Uint8Array(metaInt + 1 + 4080);
+  let len = 0;
+
+  const fill = async (need: number): Promise<boolean> => {
+    while (len < need) {
+      const { value, done } = await reader.read();
+      if (done || !value) return false;
+      const n = Math.min(value.byteLength, buf.length - len);
+      buf.set(value.subarray(0, n), len);
+      len += n;
+    }
+    return true;
+  };
 
   try {
-    while (buf.length < metaInt + 1) {
-      const { value, done } = await reader.read();
-      if (done || !value) break;
-      buf = concat(buf, copyToArrayBuffer(value));
-      if (buf.length > target) break;
-    }
-
-    if (buf.length < metaInt + 1) return null;
-
-    const lenByte = buf[metaInt];
-    const metaLen = lenByte * 16;
+    if (!(await fill(metaInt + 1))) return null;
+    const metaLen = buf[metaInt] * 16;
     if (metaLen === 0) return null;
-
-    while (buf.length < metaInt + 1 + metaLen) {
-      const { value, done } = await reader.read();
-      if (done || !value) break;
-      buf = concat(buf, copyToArrayBuffer(value));
-    }
-
-    if (buf.length < metaInt + 1 + metaLen) return null;
-    const metaBytes = buf.subarray(metaInt + 1, metaInt + 1 + metaLen);
-    const metaStr = new TextDecoder("utf-8", { fatal: false }).decode(metaBytes);
+    if (!(await fill(metaInt + 1 + metaLen))) return null;
+    const metaStr = new TextDecoder("utf-8", { fatal: false }).decode(
+      buf.subarray(metaInt + 1, metaInt + 1 + metaLen),
+    );
     return parseStreamTitle(metaStr);
   } finally {
     await reader.cancel().catch(() => {});
   }
-}
-
-// In the edge runtime ReadableStream chunks can be backed by either a
-// plain ArrayBuffer or a SharedArrayBuffer. We normalise to plain
-// ArrayBuffer so our internal buffer stays a vanilla Uint8Array and we
-// don't have to fight TypeScript over ArrayBufferLike vs ArrayBuffer.
-function copyToArrayBuffer(view: Uint8Array): Uint8Array {
-  const out = new Uint8Array(view.byteLength);
-  out.set(view);
-  return out;
 }
 
 function parseStreamTitle(meta: string): string | null {
@@ -121,13 +115,6 @@ function parseStreamTitle(meta: string): string | null {
   const title = match[1].replace(/\\'/g, "'").trim();
   if (!title || title === "-" || /^unknown/i.test(title)) return null;
   return title;
-}
-
-function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
-  const out = new Uint8Array(a.length + b.length);
-  out.set(a);
-  out.set(b, a.length);
-  return out;
 }
 
 function json(body: unknown, status: number, headers: Record<string, string> = {}) {
