@@ -29,6 +29,8 @@ export function useNowPlaying(streamUrl: string | null, enabled: boolean): NowPl
     let cancelled = false;
 
     async function fetchOnce() {
+      // Don't poll from background tabs; the title isn't visible anyway.
+      if (document.hidden) return;
       abortRef.current?.abort();
       const ac = new AbortController();
       abortRef.current = ac;
